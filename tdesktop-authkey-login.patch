@@ -1,0 +1,441 @@
+diff --git a/Telegram/CMakeLists.txt b/Telegram/CMakeLists.txt
+index 6b8af6b..e9829f5 100644
+--- a/Telegram/CMakeLists.txt
++++ b/Telegram/CMakeLists.txt
+@@ -1702,6 +1702,8 @@ PRIVATE
+     intro/intro_code.h
+     intro/intro_email.cpp
+     intro/intro_email.h
++    intro/intro_key.cpp
++    intro/intro_key.h
+     intro/intro_password_check.cpp
+     intro/intro_password_check.h
+     intro/intro_phone.cpp
+diff --git a/Telegram/SourceFiles/intro/intro.style b/Telegram/SourceFiles/intro/intro.style
+index 959f453..01845ed 100644
+--- a/Telegram/SourceFiles/intro/intro.style
++++ b/Telegram/SourceFiles/intro/intro.style
+@@ -112,6 +112,15 @@ introPhone: InputField(introCountry) {
+ 	textMargins: margins(12px, 27px, 12px, 6px);
+ 	width: 225px;
+ }
++introKey: InputField(introPhone) {
++	textMargins: margins(12px, 27px, 12px, 6px);
++	width: 300px;
++}
++introKeyDc: InputField(introKey) {
++	width: 64px;
++}
++introKeyErrorSkip: 12px;
++introKeyLoginLinkTop: 112px;
+ introQrLoginLinkTop: 368px;
+ introName: introCountry;
+ introPassword: introCountry;
+diff --git a/Telegram/SourceFiles/intro/intro_key.cpp b/Telegram/SourceFiles/intro/intro_key.cpp
+new file mode 100644
+index 0000000..60dbe02
+--- /dev/null
++++ b/Telegram/SourceFiles/intro/intro_key.cpp
+@@ -0,0 +1,219 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#include "intro/intro_key.h"
++
++#include "lang/lang_keys.h"
++#include "main/main_account.h"
++#include "ui/widgets/fields/input_field.h"
++
++#include "styles/style_intro.h"
++
++namespace Intro {
++namespace details {
++namespace {
++
++constexpr auto kAuthKeySize = MTP::AuthKey::kSize;
++constexpr auto kAuthKeyHexSize = 2 * kAuthKeySize;
++constexpr auto kMinDcId = 1;
++constexpr auto kMaxDcId = 5;
++
++[[nodiscard]] QByteArray DecodeAuthKey(const QString &text) {
++	auto compact = text;
++	static const auto SpaceOrColon = QRegularExpression("[\\s:,]+");
++	compact.remove(SpaceOrColon);
++	if (compact.startsWith(u"0x"_q, Qt::CaseInsensitive)) {
++		compact = compact.mid(2);
++	}
++	static const auto HexOnly = QRegularExpression("^[0-9a-fA-F]+$");
++	if (compact.size() == kAuthKeyHexSize && compact.contains(HexOnly)) {
++		const auto result = QByteArray::fromHex(compact.toLatin1());
++		if (result.size() == kAuthKeySize) {
++			return result;
++		}
++	}
++	auto result = QByteArray::fromBase64(
++		compact.toLatin1(),
++		QByteArray::Base64UrlEncoding | QByteArray::AbortOnBase64DecodingErrors);
++	if (result.size() != kAuthKeySize) {
++		result = QByteArray::fromBase64(compact.toLatin1());
++	}
++	return result;
++}
++
++} // namespace
++
++KeyWidget::KeyWidget(
++	QWidget *parent,
++	not_null<Main::Account*> account,
++	not_null<Data*> data)
++: Step(parent, account, data)
++, _key(
++	this,
++	st::introKey,
++	Ui::InputField::Mode::SingleLine,
++	rpl::single(u"Auth key: 256 bytes, hex or base64"_q))
++, _dc(
++	this,
++	st::introKeyDc,
++	Ui::InputField::Mode::SingleLine,
++	rpl::single(u"DC id"_q)) {
++	setTitleText(rpl::single(u"Sign in with auth key"_q));
++	setDescriptionText(rpl::single(
++		u"Paste a ready MTProto authorization key and the data center id "
++		"it belongs to. The account opens without a code or QR."_q));
++	setErrorCentered(false);
++
++	_key->setMaxLength(4096);
++	_dc->setMaxLength(4);
++	_key->changes(
++	) | rpl::on_next([=] {
++		_key->hideError();
++		hideError();
++	}, _key->lifetime());
++	_dc->changes(
++	) | rpl::on_next([=] {
++		_dc->hideError();
++		hideError();
++	}, _dc->lifetime());
++	_dc->submits(
++	) | rpl::on_next([=] {
++		submit();
++	}, _dc->lifetime());
++}
++
++QString KeyWidget::accessibilityName() {
++	return u"Sign in with auth key"_q;
++}
++
++rpl::producer<QString> KeyWidget::nextButtonText() const {
++	return rpl::single(u"Sign in"_q);
++}
++
++void KeyWidget::resizeEvent(QResizeEvent *e) {
++	Step::resizeEvent(e);
++	_key->moveToLeft(contentLeft(), contentTop() + st::introStepFieldTop);
++	_dc->moveToLeft(
++		contentLeft(),
++		_key->y() + _key->height() + st::introPhoneTop);
++}
++
++int KeyWidget::errorTop() const {
++	return _dc->y() + _dc->height() + st::introKeyErrorSkip;
++}
++
++void KeyWidget::submit() {
++	if (_sent || isHidden()) {
++		return;
++	}
++	const auto bytes = DecodeAuthKey(_key->getLastText());
++	if (bytes.size() != kAuthKeySize) {
++		_key->showError();
++		showError(rpl::single(
++			u"Key must be 512 hex characters or 256 bytes base64"_q));
++		_key->setFocus();
++		return;
++	}
++	const auto dcId = _dc->getLastText().trimmed().toInt();
++	if (dcId < kMinDcId || dcId > kMaxDcId) {
++		_dc->showError();
++		showError(rpl::single(u"DC id must be a number from 1 to 5"_q));
++		_dc->setFocus();
++		return;
++	}
++	_key->hideError();
++	_dc->hideError();
++	hideError();
++
++	auto data = MTP::AuthKey::Data();
++	memcpy(data.data(), bytes.constData(), kAuthKeySize);
++
++	_sent = true;
++	apiClear();
++	account().setMtpAuthorizationKey(dcId, data);
++	requestSelf();
++}
++
++void KeyWidget::requestSelf() {
++	_requestId = api().request(MTPusers_GetFullUser(
++		MTP_inputUserSelf()
++	)).done([=](const MTPusers_UserFull &result) {
++		_requestId = 0;
++		result.match([&](const MTPDusers_userFull &data) {
++			const auto &users = data.vusers().v;
++			for (const auto &user : users) {
++				if (user.type() == mtpc_user && user.c_user().is_self()) {
++					finish(user);
++					return;
++				}
++			}
++			if (users.size() == 1) {
++				createSessionFor(users.front());
++			} else {
++				_sent = false;
++				showError(rpl::single(
++					u"Could not get the account info for this key"_q));
++			}
++		}, [&](const auto &) {
++			_sent = false;
++			showError(rpl::single(u"Unexpected response from the server"_q));
++		});
++	}).fail([=](const MTP::Error &error) {
++		_requestId = 0;
++		requestFail(error);
++	}).send();
++}
++
++void KeyWidget::requestFail(const MTP::Error &error) {
++	_sent = false;
++
++	const auto &type = error.type();
++	if (type == u"AUTH_KEY_UNREGISTERED"_q) {
++		showError(rpl::single(
++			u"Key is not registered: the session was logged out"_q));
++	} else if (type == u"AUTH_KEY_INVALID"_q || type == u"SESSION_REVOKED"_q) {
++		showError(rpl::single(u"This auth key is invalid or revoked"_q));
++	} else if (type == u"AUTH_KEY_DUPLICATED"_q) {
++		showError(rpl::single(
++			u"This auth key is already used by another connection"_q));
++	} else if (!MTP::IgnoreError(error)) {
++		showError(rpl::single(type));
++	}
++}
++
++void KeyWidget::createSessionFor(const MTPUser &user) {
++	api().request(MTPmessages_GetDialogFilters(
++	)).done([=](const MTPmessages_DialogFilters &result) {
++		const auto &data = result.data();
++		createSession(user, QImage(), data.vfilters().v, data.is_tags_enabled());
++	}).fail([=] {
++		createSession(user, QImage(), QVector<MTPDialogFilter>(), false);
++	}).send();
++}
++
++void KeyWidget::setInnerFocus() {
++	_key->setFocusFast();
++}
++
++void KeyWidget::activate() {
++	Step::activate();
++	showChildren();
++	setInnerFocus();
++}
++
++void KeyWidget::finished() {
++	Step::finished();
++	apiClear();
++	cancelled();
++}
++
++void KeyWidget::cancelled() {
++	api().request(base::take(_requestId)).cancel();
++}
++
++} // namespace details
++} // namespace Intro
+diff --git a/Telegram/SourceFiles/intro/intro_key.h b/Telegram/SourceFiles/intro/intro_key.h
+new file mode 100644
+index 0000000..56c589b
+--- /dev/null
++++ b/Telegram/SourceFiles/intro/intro_key.h
+@@ -0,0 +1,59 @@
++/*
++This file is part of Telegram Desktop,
++the official desktop application for the Telegram messaging service.
++
++For license and copyright information please follow this link:
++https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
++*/
++#pragma once
++
++#include "intro/intro_step.h"
++#include "mtproto/mtproto_auth_key.h"
++
++#include <optional>
++
++namespace Ui {
++class InputField;
++} // namespace Ui
++
++namespace Intro {
++namespace details {
++
++// Custom sign in step: authorize an account with a raw MTProto auth key
++// (256 bytes, hex or base64) and the data center id it belongs to.
++class KeyWidget final : public Step {
++public:
++	KeyWidget(
++		QWidget *parent,
++		not_null<Main::Account*> account,
++		not_null<Data*> data);
++
++	QString accessibilityName() override;
++
++	void submit() override;
++	[[nodiscard]] rpl::producer<QString> nextButtonText() const override;
++
++	void setInnerFocus() override;
++	void activate() override;
++	void finished() override;
++	void cancelled() override;
++
++protected:
++	void resizeEvent(QResizeEvent *e) override;
++
++private:
++	[[nodiscard]] int errorTop() const override;
++
++	void requestSelf();
++	void requestFail(const MTP::Error &error);
++	void createSessionFor(const MTPUser &user);
++
++	object_ptr<Ui::InputField> _key;
++	object_ptr<Ui::InputField> _dc;
++	mtpRequestId _requestId = 0;
++	bool _sent = false;
++
++};
++
++} // namespace details
++} // namespace Intro
+diff --git a/Telegram/SourceFiles/intro/intro_start.cpp b/Telegram/SourceFiles/intro/intro_start.cpp
+index a128daf..b5f13b8 100644
+--- a/Telegram/SourceFiles/intro/intro_start.cpp
++++ b/Telegram/SourceFiles/intro/intro_start.cpp
+@@ -7,10 +7,14 @@ https://github.com/telegramdesktop/tdesktop/blob/master/LEGAL
+ */
+ #include "intro/intro_start.h"
+ 
++#include "intro/intro_key.h"
+ #include "intro/intro_qr.h"
+ #include "lang/lang_keys.h"
+ #include "main/main_account.h"
+ #include "main/main_app_config.h"
++#include "ui/widgets/buttons.h"
++
++#include "styles/style_intro.h"
+ 
+ namespace Intro {
+ namespace details {
+@@ -23,9 +27,29 @@ StartWidget::StartWidget(
+ 	setMouseTracking(true);
+ 	setTitleText(rpl::single(u"Telegram Desktop"_q));
+ 	setDescriptionText(tr::lng_intro_about());
++	setupKeyLogin();
+ 	show();
+ }
+ 
++void StartWidget::setupKeyLogin() {
++	const auto link = Ui::CreateChild<Ui::LinkButton>(
++		this,
++		u"Sign in with auth key"_q);
++	link->show();
++	rpl::combine(
++		sizeValue(),
++		link->widthValue()
++	) | rpl::on_next([=](QSize size, int width) {
++		link->moveToLeft(
++			(size.width() - width) / 2,
++			contentTop() + st::introKeyLoginLinkTop);
++	}, link->lifetime());
++
++	link->setClickedCallback([=] {
++		goNext<KeyWidget>();
++	});
++}
++
+ void StartWidget::submit() {
+ 	account().destroyStaleAuthorizationKeys();
+ 	goNext<QrWidget>();
+diff --git a/Telegram/SourceFiles/intro/intro_start.h b/Telegram/SourceFiles/intro/intro_start.h
+index 7a3fa1e..024b05b 100644
+--- a/Telegram/SourceFiles/intro/intro_start.h
++++ b/Telegram/SourceFiles/intro/intro_start.h
+@@ -32,6 +32,8 @@ public:
+ 	void setInnerFocus() override;
+ 
+ private:
++	void setupKeyLogin();
++
+ 	rpl::event_stream<> _nextButtonFocusRequests;
+ 
+ };
+diff --git a/Telegram/SourceFiles/main/main_account.cpp b/Telegram/SourceFiles/main/main_account.cpp
+index 19ddb6c..a1795ba 100644
+--- a/Telegram/SourceFiles/main/main_account.cpp
++++ b/Telegram/SourceFiles/main/main_account.cpp
+@@ -632,6 +632,34 @@ void Account::handleLoginCode(const QString &code) const {
+ 	}
+ }
+ 
++void Account::setMtpAuthorizationKey(
++		MTP::DcId dcId,
++		const MTP::AuthKey::Data &data) {
++	Expects(_mtp != nullptr);
++	Expects(!sessionExists());
++
++	{
++		const auto old = base::take(_mtp);
++		auto config = std::make_unique<MTP::Config>(old->config());
++
++		_mtpFields = MTP::Instance::Fields();
++		_mtpFields.mainDcId = dcId;
++		_mtpFields.keys.clear();
++		_mtpFields.keys.push_back(std::make_shared<MTP::AuthKey>(
++			MTP::AuthKey::Type::ReadFromFile,
++			dcId,
++			data));
++		_mtpKeysToDestroy.clear();
++		_sessionUserId = 0;
++		_sessionUserSerialized = {};
++		_sessionUserStreamVersion = 0;
++		_storedSessionSettings.reset();
++
++		startMtp(std::move(config));
++	}
++	local().writeMtpData();
++}
++
+ void Account::resetAuthorizationKeys() {
+ 	Expects(_mtp != nullptr);
+ 
+diff --git a/Telegram/SourceFiles/main/main_account.h b/Telegram/SourceFiles/main/main_account.h
+index d7cf9d8..d2d7fad 100644
+--- a/Telegram/SourceFiles/main/main_account.h
++++ b/Telegram/SourceFiles/main/main_account.h
+@@ -111,6 +111,12 @@ public:
+ 	void suggestMainDcId(MTP::DcId mainDcId);
+ 	void destroyStaleAuthorizationKeys();
+ 
++	// Custom authorization: replace the current (unauthorized) MTP instance
++	// with a new one that already has the given auth key for the given DC.
++	void setMtpAuthorizationKey(
++		MTP::DcId dcId,
++		const MTP::AuthKey::Data &data);
++
+ 	void setHandleLoginCode(Fn<void(QString)> callback);
+ 	void handleLoginCode(const QString &code) const;
+ 

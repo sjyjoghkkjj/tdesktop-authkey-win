@@ -1,0 +1,85 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 350
+
+    defaults:
+      run:
+        shell: cmd
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories
+        run: |
+          mkdir "%USERPROFILE%\TBuild\Libraries"
+          mklink /d "%GITHUB_WORKSPACE%\TBuild" "%USERPROFILE%\TBuild"
+          echo LibrariesPath=%USERPROFILE%\TBuild\Libraries\win64>>%GITHUB_ENV%
+
+      - name: Clone tdesktop v7.5.3
+        run: |
+          cd /d "%USERPROFILE%\TBuild"
+          git clone --recursive --shallow-submodules --depth 1 --branch v7.5.3 https://github.com/telegramdesktop/tdesktop.git
+          if errorlevel 1 exit /b 1
+
+      - name: Apply auth key patch
+        run: |
+          cd /d "%USERPROFILE%\TBuild\tdesktop"
+          git apply --verbose --whitespace=nowarn "%GITHUB_WORKSPACE%\tdesktop-authkey-login.patch"
+          if errorlevel 1 exit /b 1
+          git status --short
+
+      - name: MSVC environment
+        uses: Eden-CI/msvc-dev-cmd@master
+        with:
+          arch: x64
+
+      - name: Build third party libraries and static Qt
+        run: |
+          cd /d "%USERPROFILE%\TBuild"
+          set CARGO_INCREMENTAL=0
+          call tdesktop\Telegram\build\prepare\win.bat silent
+          if errorlevel 1 exit /b 1
+
+      - name: Configure
+        run: |
+          cd /d "%USERPROFILE%\TBuild\tdesktop\Telegram"
+          call configure.bat x64 -D CMAKE_CONFIGURATION_TYPES=Release -D TDESKTOP_API_ID=611335 -D TDESKTOP_API_HASH=d524b414d21f4d37f08684c1df41ac9c
+          if errorlevel 1 exit /b 1
+
+      - name: Build Telegram.exe
+        run: |
+          cmake --build "%USERPROFILE%\TBuild\tdesktop\out" --config Release --parallel
+          if errorlevel 1 exit /b 1
+
+      - name: Collect artifact
+        run: |
+          mkdir "%GITHUB_WORKSPACE%\artifact"
+          copy /y "%USERPROFILE%\TBuild\tdesktop\out\Release\Telegram.exe" "%GITHUB_WORKSPACE%\artifact\"
+          dir "%GITHUB_WORKSPACE%\artifact"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Telegram-win64-authkey
+          path: artifact\Telegram.exe
+          retention-days: 5
